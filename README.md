@@ -184,7 +184,69 @@ card). The Card column carries the BDF, model name and total memory
 (queried from nvidia-smi, matched by PCI bus id; shows a question mark if
 nvidia-smi is unavailable); the remaining columns carry the healthy /
 disabled / defective counts for GPCs and FBPs (the bit indices and the
-per-stack breakdown are in the per-card detail).
+per-stack breakdown are in the per-card detail), plus `SM non-defective` and
+`VRAM potential`, the two unlock ceilings described under Output.
+
+## NixOS / Nix flake
+
+The repo is a flake. Two parts, two different stories:
+
+**Python frontends: yes, `nix run github:` works.** `gpc_probe.py` and
+`blackbox.py` only need the Python stdlib (plus `nvidia-smi` on `PATH`, which
+the nvidia driver provides), so they run straight from GitHub:
+
+```sh
+sudo nix run github:niki-on-github/gpcprobe                       # gpc_probe.py
+sudo nix run github:niki-on-github/gpcprobe#blackbox -- live      # blackbox.py
+nix run github:niki-on-github/gpcprobe#blackbox -- cap09.rom      # offline, no root
+```
+
+`sudo nix run` needs flakes enabled for root as well (on NixOS:
+`nix.settings.experimental-features = [ "nix-command" "flakes" ];`).
+Without that, build as your user and run the result as root:
+
+```sh
+sudo $(nix build --no-link --print-out-paths github:niki-on-github/gpcprobe)/bin/gpc-probe
+```
+
+**Kernel module: not through `nix run`.** `gpcprobe.ko` has to be built
+against the exact kernel you are running, and a flake evaluates purely: it
+cannot see `uname -r`, and `nix run` cannot load modules anyway. On NixOS,
+use the flake's NixOS module instead, which builds the module against
+`config.boot.kernelPackages` (your real kernel) and rebuilds it on every kernel
+change:
+
+```nix
+# flake.nix of your system
+{
+  inputs.gpcprobe.url = "github:niki-on-github/gpcprobe";
+
+  outputs = { nixpkgs, gpcprobe, ... }: {
+    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+      modules = [
+        gpcprobe.nixosModules.default
+        {
+          programs.gpcprobe.enable = true;    # installs gpcprobe.ko + gpc-probe / gpcprobe-blackbox
+          # programs.gpcprobe.autoLoad = true; # load at boot instead of on demand
+        }
+      ];
+    };
+  };
+}
+```
+
+After `nixos-rebuild switch`:
+
+```sh
+sudo modprobe gpcprobe
+sudo gpc-probe                 # or: sudo nix run github:niki-on-github/gpcprobe
+sudo gpcprobe-blackbox live
+sudo modprobe -r gpcprobe
+```
+
+`packages.<system>.gpcprobe-kmod` also exists. It is built against nixpkgs'
+default `linuxPackages` kernel, so it only loads if that is the kernel you
+boot.
 
 ## Usage
 
@@ -277,6 +339,11 @@ sudo rmmod gpcprobe
     4    8,9   16, 17, 18, 19  8/8  full                     16 GiB
     5    10,11  20, 21          4/8  half (FBP11 def)         8 GiB
     16/24 FBPA = 4096-bit  |  per-FBPA 4 GiB  |  die 2 GiB  |  64 GiB exposed  |  96 GiB max (all 48 die slots)
+  VRAM unlock potential (disabled, not defective; FBP f = FBPA 2f,2f+1)
+    recoverable FBP          1, 4
+    recoverable FBPA         2, 3, 8, 9
+    non-defective            20/24 FBPA = 5120-bit  |  80 GiB at the current 4 GiB/FBPA window (+16 GiB)
+    (ceiling only: fused-off partitions need a working override; not verified on hardware)
   TPC/GPC arrays (one dword per GPC)
     FUSE_CTRL_OPT_TPC_GPC    0:0x00  1:0x00  2:0x00  3:0x00  4:0x00  5:0x00  6:0x00  7:0x00
     FUSE_STATUS_OPT_TPC_GPC  0:0xff  1:0x01  2:0xff  3:0x01  4:0x01  5:0x01  6:0x01  7:0xff
@@ -305,6 +372,19 @@ sudo rmmod gpcprobe
   bring-up. `SHADOW_WDR` family: `0x8000f000` (8 GB cards), `0x8273ff83`
   (10 GB card), `0xNN00f000` (A100s) — the high byte differs per card and
   nobody has decoded it into vendor/density yet.
+- **VRAM unlock potential:** an FBPA counts as recoverable when it is fused
+  off (`OPT_FBPA_DISABLE`) but neither it (`OPT_FBPA_DEFECTIVE`) nor its parent
+  FBP (`OPT_FBP_DEFECTIVE`, FBP *f* = FBPA 2*f*, 2*f*+1) is marked defective.
+  The ceiling is that FBPA count times the per-FBPA window the card currently
+  runs. On this SKU FBP 1 and 4 are disabled but not defective, so the ceiling
+  is 20/24 FBPA = 5120-bit, which is 80 GiB at 4 GiB/FBPA (10 GiB at the stock
+  512 MiB window). This is a ceiling, not a verified unlock: bringing the
+  fused-off partitions up needs a working override.
+- **Non-defective SMs:** the SM census adds an `ok SM` column. It counts
+  every TPC slot not set in `OPT_TPC_GPC[i]_DEFECTIVE` (2 SM each) in every GPC
+  not set in `OPT_GPC_DEFECTIVE`, whatever the disable/reconfig fusing.
+  Compare it with the active `SM` count to see how many SMs are trimmed but
+  physically good.
 - **Status shadows:** read-only copies the firmware consumes. A `[!= fuse]`
   flag means a live override has diverged from the fused value.
 

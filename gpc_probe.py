@@ -324,6 +324,27 @@ def stack_report(vals, mib):
             parts.append(f"{fmt_mem(NUM_STACKS * 8 * per // 2)} max (all 48 die slots)")
     print("    " + "  |  ".join(parts))
 
+    # Unlock potential: an FBPA is recoverable if it is fused off but neither
+    # it (OPT_FBPA_DEFECTIVE) nor its parent FBP (OPT_FBP_DEFECTIVE; FBP f =
+    # FBPA 2f, 2f+1) is marked defective.
+    dead = dfc | {k for f in f_dfc for k in (2 * f, 2 * f + 1)}
+    usable = [k for k in range(24) if k not in dead]
+    recov = sorted(set(usable) - set(active))
+    recov_fbp = sorted(f for f in f_dis - f_dfc
+                       if 2 * f not in dead or 2 * f + 1 not in dead)
+    print("  VRAM unlock potential (disabled, not defective; FBP f = FBPA 2f,2f+1)")
+    print(f"    recoverable FBP          {fmt(recov_fbp)}")
+    print(f"    recoverable FBPA         {fmt(recov)}")
+    line = (f"    non-defective            {len(usable)}/24 FBPA = "
+            f"{256 * len(usable)}-bit")
+    if per:
+        line += (f"  |  {fmt_mem(per * len(usable))} at the current "
+                 f"{fmt_mem(per)}/FBPA window (+{fmt_mem(per * len(recov))})")
+    print(line)
+    print("    (ceiling only: fused-off partitions need a working override; "
+          "not verified on hardware)")
+    return per * len(usable) if per else None
+
 
 def _tpc_row(g, dfc, dis, rec, st, ct, ov, bad):
     return (f"    {g:<3}  {dfc:<10}  {dis:<8}  {rec:<9}  "
@@ -341,7 +362,7 @@ def tpc_report(rd):
     print("  TPC per GPC (defective = bad silicon; status = effective mask)")
     print(_tpc_row("GPC", "defective", "disable", "reconfig",
                    "status", "ctrl", "ovr", "bad TPCs"))
-    ctrl, status = [], []
+    ctrl, status, defective = [], [], []
     bad_parts = []
     for g in range(8):
         dfc = rd(TPC_DEFECTIVE[g]) & 0xFF
@@ -352,6 +373,7 @@ def tpc_report(rd):
         ov = rd(TPC_OVERRIDE_BASE + 4 * g)
         status.append(st)
         ctrl.append(ct)
+        defective.append(dfc)
         bits = bits_set(dfc, 8)
         if bits:
             bad_parts.append(f"GPC {g} TPC {fmt(bits)}")
@@ -368,10 +390,10 @@ def tpc_report(rd):
                        f"0x{st & 0xFF:02x}", f"0x{ct & 0xFF:02x}",
                        f"0x{ov & 0xFF:02x}", f"{fmt(bits)}{flag}"))
     print("    bad silicon: " + ("; ".join(bad_parts) if bad_parts else "none"))
-    return ctrl, status
+    return ctrl, status, defective
 
 
-def sm_report(vals, fuse_tpc, stat_tpc):
+def sm_report(vals, fuse_tpc, stat_tpc, dfc_tpc):
     """Per-GPC SM census — how many SMs are active in each GPC.
 
     SMs = 2 per TPC (SM_PER_TPC); a GPC's live TPC count is 8 minus the
@@ -382,7 +404,11 @@ def sm_report(vals, fuse_tpc, stat_tpc):
     confirmed 70 stock -> 74 after the GPC 4/5 reconfig unlock). GPCs that
     are fused off (OPT_GPC_DISABLE) or runtime-disabled (CTRL_OPT_GPC) or
     defective contribute 0 SM. A fuse-vs-status divergence per GPC flags
-    a live reconfig override in place. Returns the card's total SM count.
+    a live reconfig override in place.
+
+    The "ok SM" column is the non-defective ceiling: every TPC slot not set
+    in OPT_TPC_GPC[i]_DEFECTIVE, in every GPC not in OPT_GPC_DEFECTIVE,
+    regardless of disable/reconfig fusing. Returns (active SM, ok SM).
     """
     gpc_dfc = set(bits_set(vals["OPT_GPC_DEFECTIVE"], 8))
     gpc_fus = set(bits_set(vals["OPT_GPC_DISABLE"], 8))
@@ -390,8 +416,8 @@ def sm_report(vals, fuse_tpc, stat_tpc):
 
     print("  SM census (2 SM/TPC, 8 TPC slots/GPC; STATUS = effective state)")
     print(f"    {'GPC':<5} {'state':<14} {'fuse TPC':<10} {'status TPC':<12} "
-          f"{'TPC':<6} {'SM'}")
-    n_gpc = n_tpc = n_sm = 0
+          f"{'TPC':<6} {'SM':<4} {'ok SM'}")
+    n_gpc = n_tpc = n_sm = n_ok = 0
     for g in range(8):
         if g in gpc_dfc:
             state = "defective"
@@ -402,6 +428,9 @@ def sm_report(vals, fuse_tpc, stat_tpc):
             state = "active"
         st = stat_tpc[g] & 0xFF
         tpc = TPC_SLOTS_PER_GPC - bin(st).count("1")
+        ok = (0 if state == "defective" else
+              (TPC_SLOTS_PER_GPC - bin(dfc_tpc[g] & 0xFF).count("1")) * SM_PER_TPC)
+        n_ok += ok
         if state == "active":
             n_gpc += 1
             n_tpc += tpc
@@ -409,9 +438,11 @@ def sm_report(vals, fuse_tpc, stat_tpc):
         ovr = (f"   <- override (fuse 0x{fuse_tpc[g] & 0xFF:02x})"
                if fuse_tpc[g] != stat_tpc[g] else "")
         print(f"    {g:<5} {state:<14} 0x{fuse_tpc[g] & 0xFF:02x}     "
-              f"0x{st:02x}       {tpc}/8    {tpc * SM_PER_TPC if state == 'active' else 0}{ovr}")
-    print(f"    total: {n_gpc}/8 GPC active, {n_tpc} TPC, {n_sm} SM")
-    return n_sm
+              f"0x{st:02x}       {tpc}/8    "
+              f"{tpc * SM_PER_TPC if state == 'active' else 0:<4} {ok}{ovr}")
+    print(f"    total: {n_gpc}/8 GPC active, {n_tpc} TPC, {n_sm} SM  |  "
+          f"{n_ok} non-defective SM (+{n_ok - n_sm} over active)")
+    return n_sm, n_ok
 
 
 def main():
@@ -469,10 +500,10 @@ def main():
                 suffix = f"  ({note})" if note else ""
                 print(f"    {label:<24} 0x{vals[label]:08x}{suffix}")
 
-        stack_report(vals, mib)
+        vram_max = stack_report(vals, mib)
 
-        ctrl_tpc, stat_tpc = tpc_report(lambda off: rd(i, off))
-        n_sm = sm_report(vals, ctrl_tpc, stat_tpc)
+        ctrl_tpc, stat_tpc, dfc_tpc = tpc_report(lambda off: rd(i, off))
+        n_sm, n_ok = sm_report(vals, ctrl_tpc, stat_tpc, dfc_tpc)
 
         print("  status shadows (should equal fuses)")
         for status_off, sname in STATUS_NAMES.items():
@@ -496,10 +527,13 @@ def main():
             str(len(bits_set(fb_d, 12))),
             str(len(bits_set(fb_f, 12))),
             str(n_sm),
+            str(n_ok),
+            fmt_mem(vram_max),
         ])
 
     headers = ["Card", "GPC healthy", "GPC disabled", "GPC defective",
-               "FBP healthy", "FBP disabled", "FBP defective", "SM total"]
+               "FBP healthy", "FBP disabled", "FBP defective", "SM total",
+               "SM non-defective", "VRAM potential"]
     table = [headers] + rows
     widths = [max(len(str(r[c])) for r in table) for c in range(len(headers))]
     print("Summary")
